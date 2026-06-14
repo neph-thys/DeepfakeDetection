@@ -1,0 +1,8 @@
+data/real_vs_fake/
+data/requirements/
+
+.venv/
+.idea/
+
+__pycache__/
+*.pyc
