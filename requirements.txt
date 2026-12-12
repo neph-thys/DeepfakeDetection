@@ -1,0 +1,11 @@
+# Runtime requirements (app, training, evaluation, video).
+# The extra index gives the small CPU-only PyTorch build, which matters on Streamlit Cloud.
+# On Kaggle/Colab do NOT pip-install this file: torch, torchvision, numpy and Pillow are preinstalled.
+--extra-index-url https://download.pytorch.org/whl/cpu
+streamlit>=1.50
+torch>=2.2
+torchvision>=0.17
+numpy
+Pillow
+# OpenCV 4.x: the YuNet face-detector model used here is the fixed-shape variant that OpenCV 4.x supports.
+opencv-python-headless>=4.9,<5

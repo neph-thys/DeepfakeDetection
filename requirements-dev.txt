@@ -1,0 +1,4 @@
+# Extras for working on the project locally.
+-r requirements.txt
+matplotlib          # evaluate.py charts (confusion matrix, ROC, score histogram)
+kaggle              # download_dataset.py

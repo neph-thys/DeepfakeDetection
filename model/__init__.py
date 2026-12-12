@@ -1,1 +1,1 @@
-from model.model import DeepfakeDetector, FocalLoss
+# package marker (intentionally empty - do not import anything here)

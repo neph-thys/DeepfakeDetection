@@ -1,8 +1,13 @@
-data/real_vs_fake/
-data/requirements/
-
 .venv/
-.idea/
-
 __pycache__/
 *.pyc
+.idea/
+kaggle.json
+
+# dataset images are big - keep them out of git (the small CSVs are fine)
+data/real_vs_fake/
+*.zip
+
+# keep the trained weights and the evaluation reports IN git
+!model/weights/*.pth
+!reports/

@@ -1,103 +1,52 @@
-"""
-Grad-CAM visualization to highlight regions the model uses for deepfake detection.
-"""
+"""Grad-CAM: which image regions pushed the score toward FAKE."""
 
-import random
+import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
-import cv2
 from PIL import Image
-from torchvision import transforms
 
-PREPROCESS = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-])
+from model.predict import build_eval_transform
 
 
-def generate_gradcam(model, image: Image.Image, model_loaded: bool) -> Image.Image:
+def generate_gradcam(model, meta, face_img: Image.Image, target: str = "fake"):
+    """Return (overlay PIL image | None, error message | None).
+
+    The network outputs P(real), so the 'fake' evidence is the NEGATIVE logit.
+    Nothing is faked: if this fails, the caller gets an error, not a made-up heatmap.
     """
-    Generate a Grad-CAM heatmap overlaid on the original image.
-    Falls back to a synthetic demo heatmap if model isn't loaded.
-    """
-    img_resized = image.resize((224, 224))
-    img_np = np.array(img_resized)
-
-    if not model_loaded:
-        return _demo_heatmap(img_np)
-
+    if model is None:
+        return None, "Model not loaded."
+    handle = None
     try:
-        return _real_gradcam(model, image, img_np)
-    except Exception:
-        return _demo_heatmap(img_np)
+        size = int(meta.get("img_size", 128))
+        x = build_eval_transform(size)(face_img.convert("RGB")).unsqueeze(0).requires_grad_(True)
+        store = {}
 
+        def fwd_hook(_module, _inp, out):
+            store["act"] = out
+            out.register_hook(lambda g: store.__setitem__("grad", g))
 
-def _real_gradcam(model, image: Image.Image, img_np: np.ndarray) -> Image.Image:
-    model.eval()
-    tensor = PREPROCESS(image).unsqueeze(0)
-    tensor.requires_grad_(True)
+        handle = model.features[-1].register_forward_hook(fwd_hook)
+        model.eval()
+        with torch.enable_grad():
+            model.zero_grad(set_to_none=True)
+            z = model.logits(x).sum()                 # > 0 means 'real'
+            (-z if target == "fake" else z).backward()
 
-    # Forward through features, capture activations + gradients
-    activations = []
-    gradients = []
+        act = store["act"].detach()[0]                # (C, h, w)
+        grad = store["grad"].detach()[0]
+        weights = grad.mean(dim=(1, 2), keepdim=True)
+        cam = torch.relu((weights * act).sum(dim=0))
+        if float(cam.max()) <= 0:
+            return None, f"No region increased the '{target}' score for this image."
+        cam = (cam / cam.max()).numpy()
 
-    def fwd_hook(module, inp, out):
-        activations.append(out)
-
-    def bwd_hook(module, grad_in, grad_out):
-        gradients.append(grad_out[0])
-
-    # Hook on the last conv block
-    last_block = model.features[-1]
-    fh = last_block.register_forward_hook(fwd_hook)
-    bh = last_block.register_backward_hook(bwd_hook)
-
-    output = model(tensor)
-    model.zero_grad()
-    output.backward()
-
-    fh.remove()
-    bh.remove()
-
-    if not activations or not gradients:
-        return _demo_heatmap(img_np)
-
-    acts = activations[0].detach()   # (1, C, H, W)
-    grads = gradients[0].detach()    # (1, C, H, W)
-
-    # Pool gradients over spatial dims
-    weights = grads.mean(dim=[2, 3], keepdim=True)  # (1, C, 1, 1)
-    cam = (weights * acts).sum(dim=1).squeeze(0)    # (H, W)
-    cam = F.relu(cam)
-    cam = cam / (cam.max() + 1e-8)
-    cam_np = cam.numpy()
-
-    return _overlay_heatmap(img_np, cam_np)
-
-
-def _demo_heatmap(img_np: np.ndarray) -> Image.Image:
-    """Synthetic face-centered heatmap for demo mode."""
-    h, w = img_np.shape[:2]
-    cam = np.zeros((h, w), dtype=np.float32)
-
-    # Simulate face-region activation
-    cx, cy = w // 2, h // 2 - h // 8
-    Y, X = np.ogrid[:h, :w]
-    sigma = h // 3
-    cam = np.exp(-((X - cx) ** 2 + (Y - cy) ** 2) / (2 * sigma ** 2))
-    cam += np.random.rand(h, w) * 0.15  # slight noise
-    cam = np.clip(cam, 0, 1)
-
-    return _overlay_heatmap(img_np, cam)
-
-
-def _overlay_heatmap(img_np: np.ndarray, cam: np.ndarray) -> Image.Image:
-    """Blend a CAM heatmap with the original image."""
-    cam_resized = cv2.resize(cam, (img_np.shape[1], img_np.shape[0]))
-    heatmap = cv2.applyColorMap(np.uint8(255 * cam_resized), cv2.COLORMAP_JET)
-    heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
-
-    overlay = cv2.addWeighted(img_np, 0.55, heatmap, 0.45, 0)
-    return Image.fromarray(overlay)
+        base = np.asarray(face_img.convert("RGB").resize((256, 256)))
+        cam_up = np.clip(cv2.resize(cam, (256, 256), interpolation=cv2.INTER_CUBIC), 0, 1)
+        heat = cv2.cvtColor(cv2.applyColorMap(np.uint8(255 * cam_up), cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
+        return Image.fromarray(cv2.addWeighted(base, 0.55, heat, 0.45, 0)), None
+    except Exception as e:
+        return None, f"Grad-CAM unavailable: {e}"
+    finally:
+        if handle is not None:
+            handle.remove()

@@ -1,6 +1,11 @@
 """
-DeepfakeDetector — MobileNetV3-Small backbone.
-Optimized for CPU training on laptops.
+MobileNetV3-Small binary classifier.
+
+LABEL CONVENTION (used everywhere in this project)
+--------------------------------------------------
+torchvision's ImageFolder sorts class folders alphabetically, so fake=0, real=1.
+The network is trained so that   output = P(real).
+Therefore                        P(fake) = 1 - output.
 """
 
 import torch
@@ -9,26 +14,15 @@ from torchvision import models
 
 
 class DeepfakeDetector(nn.Module):
-    """
-    MobileNetV3-Small backbonstreae with a custom binary classification head.
-    ~2.5M params — fast on CPU, good accuracy with transfer learning.
-    Output: P(fake) in [0, 1]
-    """
-
     def __init__(self, pretrained: bool = True, dropout: float = 0.3):
         super().__init__()
-
         weights = models.MobileNet_V3_Small_Weights.IMAGENET1K_V1 if pretrained else None
         backbone = models.mobilenet_v3_small(weights=weights)
 
-        # Keep feature extractor, replace classifier
         self.features = backbone.features
-        self.avgpool  = backbone.avgpool
-
-        in_features = 576  # MobileNetV3-Small last channel count
-
+        self.avgpool = backbone.avgpool
         self.classifier = nn.Sequential(
-            nn.Linear(in_features, 256),
+            nn.Linear(576, 256),
             nn.Hardswish(),
             nn.Dropout(p=dropout),
             nn.Linear(256, 64),
@@ -36,38 +30,41 @@ class DeepfakeDetector(nn.Module):
             nn.Linear(64, 1),
         )
 
-        # Freeze all backbone layers initially — only train the head
-        for param in self.features.parameters():
-            param.requires_grad = False
+        # Start with the backbone frozen; only the head trains.
+        for p in self.features.parameters():
+            p.requires_grad = False
 
+    # ── freezing helpers ───────────────────────────────────────────────────────
     def unfreeze_last_n(self, n: int = 3):
-        """Unfreeze last n feature blocks for fine-tuning."""
-        blocks = list(self.features.children())
-        for block in blocks[-n:]:
-            for param in block.parameters():
-                param.requires_grad = True
+        for block in list(self.features.children())[-n:]:
+            for p in block.parameters():
+                p.requires_grad = True
 
     def unfreeze_all(self):
-        for param in self.parameters():
-            param.requires_grad = True
+        for p in self.parameters():
+            p.requires_grad = True
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def train(self, mode: bool = True):
+        """Keep BatchNorm layers of frozen blocks in eval mode.
+
+        Otherwise their running statistics keep drifting while the weights are
+        frozen, which quietly changes what the frozen backbone computes.
+        """
+        super().train(mode)
+        if mode:
+            for m in self.features.modules():
+                if isinstance(m, nn.BatchNorm2d) and not any(p.requires_grad for p in m.parameters()):
+                    m.eval()
+        return self
+
+    # ── forward ────────────────────────────────────────────────────────────────
+    def logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Raw score. Positive = 'real', negative = 'fake'."""
         x = self.features(x)
         x = self.avgpool(x)
         x = torch.flatten(x, 1)
-        x = self.classifier(x)
-        return torch.sigmoid(x).squeeze(1)
+        return self.classifier(x).squeeze(1)
 
-
-class FocalLoss(nn.Module):
-    """Focal Loss to handle class imbalance."""
-    def __init__(self, alpha: float = 0.25, gamma: float = 2.0):
-        super().__init__()
-        self.alpha = alpha
-        self.gamma = gamma
-
-    def forward(self, preds: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        bce = nn.functional.binary_cross_entropy(preds, targets.float(), reduction="none")
-        pt  = torch.where(targets == 1, preds, 1 - preds)
-        w   = self.alpha * (1 - pt) ** self.gamma
-        return (w * bce).mean()
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """P(real)."""
+        return torch.sigmoid(self.logits(x))

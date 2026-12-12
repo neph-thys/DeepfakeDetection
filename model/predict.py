@@ -1,82 +1,84 @@
-"""
-Inference utilities for image and video deepfake detection.
-"""
+"""Loading the trained detector and running inference on ONE (face) image."""
 
-import random
-import numpy as np
+from pathlib import Path
+
 import torch
-import cv2
-from PIL import Image
 from torchvision import transforms
 
-INFERENCE_TRANSFORM = transforms.Compose([
-    transforms.Resize((128, 128)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-])
+from model.model import DeepfakeDetector
+
+ROOT = Path(__file__).resolve().parent.parent
+WEIGHTS_PATH = ROOT / "model" / "weights" / "deepfake_detector.pth"
+
+LEGACY_IMG_SIZE = 128            # checkpoints saved by the first version of train.py
+MEAN = [0.485, 0.456, 0.406]
+STD = [0.229, 0.224, 0.225]
 
 
-def predict_image(model, image: Image.Image, model_loaded: bool) -> dict:
+def build_eval_transform(img_size: int):
+    """The ONE preprocessing used for validation, evaluation and the app."""
+    return transforms.Compose([
+        transforms.Resize((img_size, img_size)),
+        transforms.ToTensor(),
+        transforms.Normalize(MEAN, STD),
+    ])
+
+
+def load_detector(weights_path=WEIGHTS_PATH):
+    """Return (model, meta). On failure model is None and meta['error'] explains why.
+
+    Understands both the new checkpoint format (a dict with 'state_dict' and
+    metadata such as img_size) and the old plain state_dict (assumed 128 px).
     """
-    Run inference on a PIL image.
-    Returns dict with 'prob_fake' in [0, 1].
+    path = Path(weights_path)
+    if not path.exists():
+        return None, {"error": f"No weights found at {path}. Train a model first (see README)."}
+    try:
+        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(ckpt, dict) and "state_dict" in ckpt:
+            state = ckpt["state_dict"]
+            meta = {k: v for k, v in ckpt.items() if k != "state_dict"}
+        else:
+            state, meta = ckpt, {"legacy": True}
+        meta.setdefault("img_size", LEGACY_IMG_SIZE)
+        model = DeepfakeDetector(pretrained=False)   # no ImageNet download at app start
+        model.load_state_dict(state)
+        model.eval()
+        meta["error"] = None
+        return model, meta
+    except Exception as e:  # corrupted file, wrong architecture, ...
+        return None, {"error": f"Could not load weights: {e}"}
+
+
+@torch.no_grad()
+def predict_image(model, meta, image, tta: bool = True) -> dict:
+    """Score one PIL image (should already be a face crop).
+
+    tta=True averages the prediction for the image and its horizontal mirror.
+    Returns a dict; check result['ok'] before using the numbers.
     """
-    if not model_loaded:
-        # Demo mode — return plausible random result
-        prob_fake = random.uniform(0.05, 0.95)
-        return {"prob_fake": prob_fake}
+    if model is None:
+        return {"ok": False, "error": (meta or {}).get("error") or "Model not loaded."}
+    try:
+        x = build_eval_transform(int(meta["img_size"]))(image.convert("RGB")).unsqueeze(0)
+        if tta:
+            x = torch.cat([x, torch.flip(x, dims=[3])], dim=0)
+        p_real = float(model(x).mean())
+        return {"ok": True, "error": None, "tta": tta,
+                "raw_output": p_real, "prob_real": p_real, "prob_fake": 1.0 - p_real}
+    except Exception as e:
+        return {"ok": False, "error": f"Prediction failed: {e}"}
 
-    model.eval()
-    with torch.no_grad():
-        tensor = INFERENCE_TRANSFORM(image).unsqueeze(0)
-        raw = model(tensor).item()
-        prob_fake = 1.0 - raw
 
-    return {"prob_fake": prob_fake}
-
-
-def predict_video(
-    model,
-    video_path: str,
-    model_loaded: bool,
-    frame_skip: int = 10,
-    max_frames: int = 50,
-    progress_callback=None,
-) -> dict:
-    """
-    Run inference on a video file, sampling every `frame_skip` frames.
-    Returns per-frame probabilities and frame indices.
-    """
-    cap = cv2.VideoCapture(video_path)
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    frame_probs = []
-    frame_indices = []
-    frame_idx = 0
-    analyzed = 0
-
-    while cap.isOpened() and analyzed < max_frames:
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        if frame_idx % frame_skip == 0:
-            # Convert BGR → RGB PIL
-            pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            result = predict_image(model, pil_img, model_loaded)
-            frame_probs.append(result["prob_fake"])
-            frame_indices.append(frame_idx)
-            analyzed += 1
-
-            if progress_callback:
-                progress = min(analyzed / max_frames, 1.0)
-                progress_callback(progress, f"Analyzing frame {frame_idx}/{total}...")
-
-        frame_idx += 1
-
-    cap.release()
-
-    return {
-        "frame_probs": frame_probs,
-        "frame_indices": frame_indices,
-    }
+@torch.no_grad()
+def predict_batch(model, meta, images, tta: bool = True, chunk: int = 32):
+    """P(fake) for a list of PIL face crops - same preprocessing as predict_image, but batched."""
+    tf = build_eval_transform(int(meta["img_size"]))
+    out = []
+    for i in range(0, len(images), chunk):
+        x = torch.stack([tf(im.convert("RGB")) for im in images[i:i + chunk]])
+        p_real = model(x)
+        if tta:
+            p_real = (p_real + model(torch.flip(x, dims=[3]))) / 2
+        out.extend((1.0 - p_real).tolist())
+    return out
